@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Assets/JOGO/LEVEL1/SCRIPTS/Characters/PlayerJumpState.cs" Link="PlayerJumpState.cs" />
+    <Compile Include="../../Assets/JOGO/LEVEL1/SCRIPTS/Characters/PlayerAttackState.cs" Link="PlayerAttackState.cs" />
+  </ItemGroup>
+</Project>

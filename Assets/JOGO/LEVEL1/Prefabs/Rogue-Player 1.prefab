@@ -111,7 +111,7 @@ GameObject:
   - component: {fileID: 7985403689559477086}
   m_Layer: 6
   m_Name: Rogue-Player 1
-  m_TagString: Untagged
+  m_TagString: Player
   m_Icon: {fileID: 0}
   m_NavMeshLayer: 0
   m_StaticEditorFlags: 0
@@ -308,11 +308,11 @@ MonoBehaviour:
   maxHealth: 100
   currentHealth: 0
   Position: {x: 0, y: 0, z: 0}
-  attackPoint: {fileID: 0}
+  attackPoint: {fileID: 7985403688104219970}
   attackPointRadius: 1
   enemyLayerMask:
     serializedVersion: 2
     m_Bits: 256
   enemyDamageValue: 20
   attackCooldown: 0.1
-  attackSound: {fileID: 0}
+  attackSound: {fileID: 8300000, guid: d662dbb8222678840aef07c7408ffb78, type: 3}

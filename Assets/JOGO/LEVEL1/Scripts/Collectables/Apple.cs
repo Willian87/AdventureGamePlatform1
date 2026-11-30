@@ -1,19 +1,24 @@
-using System.Collections;
-using System.Collections.Generic;
-using UnityEngine;
 using System;
+using UnityEngine;
 
+[DisallowMultipleComponent]
 public class Apple : MonoBehaviour, CollectableItems
 {
     public static event Action OnAppleCollected;
-    public int healthIncrease = 20; // Amount of health to increase after a set number of Apples
+    [Min(0)] public int healthIncrease = 20;
+    private bool collected;
 
-    public void Collector()
+    public bool TryCollect()
     {
-        Debug.Log("Tem veneno");
-        Destroy(gameObject);
+        if (collected || !isActiveAndEnabled) return false;
+        collected = true;
+        gameObject.SetActive(false);
         OnAppleCollected?.Invoke();
+
+        Destroy(gameObject);
+        return true;
     }
 
-    
+    // Preserves existing animation and UnityEvent bindings.
+    public void Collector() => TryCollect();
 }

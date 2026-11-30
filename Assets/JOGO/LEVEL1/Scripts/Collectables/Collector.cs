@@ -1,93 +1,82 @@
 using System;
 using System.Collections;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
+/// <summary>Owns lives and pickup progress for its player.</summary>
+[DisallowMultipleComponent]
 public class Collector : MonoBehaviour
 {
-    private int coinCount = 0;
-    private int coinsNeededForHealthIncrease = 15; // Number of coins needed to increase health
-    private int heartCount = 3; // Initial number of lives (hearts)
-
+    [Min(1)] [SerializeField] private int coinsNeededForHealthIncrease = 15;
+    [Min(1)] [SerializeField] private int startingLives = 3;
     [SerializeField] private GameOverManager gameOverManager;
-    [SerializeField] private float gameOverCount;
-
+    [Min(0f)] [SerializeField] private float gameOverCount;
     public static event Action OnCoinCountReset;
+    public event Action<int> CoinsChanged;
+    public event Action<int> LivesChanged;
+    public int CoinCount => coinCount;
+    public int Lives => heartCount;
 
+    private int coinCount;
+    private int heartCount;
     private PlayerCombat playerCombat;
+    private HeartUI heartUI;
+    private Coroutine gameOverRoutine;
 
     private void Awake()
     {
-        UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
+        playerCombat = GetComponent<PlayerCombat>();
+        heartCount = Mathf.Max(1, startingLives);
+        SceneManager.sceneLoaded += OnSceneLoaded;
     }
 
-    private void OnDestroy()
+    private void Start() => BindSceneReferences();
+
+    private void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene, LoadSceneMode mode)
     {
-        UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
+        if (playerCombat != PlayerCombat.instance) return;
+        BindSceneReferences();
     }
 
-    private void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene,
-        UnityEngine.SceneManagement.LoadSceneMode mode)
+    private void BindSceneReferences()
     {
-        if (GetComponent<PlayerCombat>() != PlayerCombat.instance) return;
         if (gameOverManager == null) gameOverManager = FindObjectOfType<GameOverManager>(true);
+        heartUI = PersistentGameplayUI.FindHUD<HeartUI>();
         UpdateHeartUI();
     }
 
     public void ResetLives()
     {
-        StopAllCoroutines();
-        heartCount = 3;
+        CancelGameOver();
+        heartCount = Mathf.Max(1, startingLives);
         coinCount = 0;
         OnCoinCountReset?.Invoke();
-        UpdateHeartUI();
-    }
-
-    private void Start()
-    {
-        playerCombat = GetComponent<PlayerCombat>();
+        CoinsChanged?.Invoke(coinCount);
         UpdateHeartUI();
     }
 
     private void OnTriggerEnter2D(Collider2D collision)
     {
-        CollectableItems collectables = collision.GetComponent<CollectableItems>();
-        if (collectables != null)
+        if (playerCombat == null || !playerCombat.isActiveAndEnabled || playerCombat.IsDead || Time.timeScale <= 0f) return;
+        CollectableItems pickup = collision.GetComponentInParent<CollectableItems>();
+        if (pickup == null || !pickup.TryCollect()) return;
+        if (pickup is Coins coins)
         {
-            collectables.Collector();
-            if (collectables is Coins)
+            coinCount++;
+            if (coinCount >= coinsNeededForHealthIncrease && playerCombat.currentHealth < playerCombat.maxHealth)
             {
-                coinCount++;
-                CheckCoinCountForHealthIncrease(((Coins)collectables).healthIncrease);
-            }
-            else if (collectables is Heart)
-            {
-                IncrementHeartCount();
-            }
-            else if(collectables is Apple)
-            {
-                playerCombat.IncreaseHealth(((Apple)collectables).healthIncrease);
-            }
-        }
-    }
-
-    private void CheckCoinCountForHealthIncrease(int healthIncreaseAmount)
-    {
-        if(playerCombat.currentHealth < playerCombat.maxHealth)
-        {
-            if (coinCount >= coinsNeededForHealthIncrease)
-            {
-                playerCombat.IncreaseHealth(healthIncreaseAmount);
-                coinCount = 0; // Reset coin count after increasing health
+                playerCombat.IncreaseHealth(coins.healthIncrease);
+                coinCount = 0;
                 OnCoinCountReset?.Invoke();
             }
+            CoinsChanged?.Invoke(coinCount);
         }
-        
-    }
-
-    private void IncrementHeartCount()
-    {
-        heartCount++;
-        UpdateHeartUI();
+        else if (pickup is Heart)
+        {
+            if (heartCount < int.MaxValue) heartCount++;
+            UpdateHeartUI();
+        }
+        else if (pickup is Apple apple) playerCombat.IncreaseHealth(apple.healthIncrease);
     }
 
     public void DecreaseHeartCount()
@@ -95,35 +84,40 @@ public class Collector : MonoBehaviour
         if (heartCount <= 0) return;
         heartCount--;
         UpdateHeartUI();
-
-        if (heartCount <= 0)
-        {
-            StartCoroutine(GameOver());
-        }
+        if (heartCount == 0 && gameOverRoutine == null) gameOverRoutine = StartCoroutine(GameOver());
     }
 
-    public int GetHeartCount() 
-    {
-        return heartCount;
-    }
+    public int GetHeartCount() => heartCount;
 
     private void UpdateHeartUI()
     {
-        HeartUI heartUI = PersistentGameplayUI.FindHUD<HeartUI>();
         if (heartUI != null) heartUI.SetHeartCount(heartCount);
+        LivesChanged?.Invoke(heartCount);
     }
-
-    //private void GameOver()
-    //{
-    //    Debug.Log("Game Over!");
-    //    // Add game-over handling logic here (e.g., show game-over screen, stop gameplay)
-        
-    //    StartCoroutine(GameOver());
-    //}
 
     private IEnumerator GameOver()
     {
-        yield return new WaitForSeconds(gameOverCount);
-        gameOverManager.TriggerGameOver();
+        yield return new WaitForSeconds(Mathf.Max(0f, gameOverCount));
+        if (gameOverManager == null) BindSceneReferences();
+        if (gameOverManager != null) gameOverManager.TriggerGameOver();
+        else Debug.LogError("No GameOverManager is available for this level.", this);
+        gameOverRoutine = null;
+    }
+
+    private void CancelGameOver()
+    {
+        if (gameOverRoutine != null) StopCoroutine(gameOverRoutine);
+        gameOverRoutine = null;
+    }
+
+    private void OnDisable() => CancelGameOver();
+
+    private void OnDestroy() => SceneManager.sceneLoaded -= OnSceneLoaded;
+
+    private void OnValidate()
+    {
+        startingLives = Mathf.Max(1, startingLives);
+        coinsNeededForHealthIncrease = Mathf.Max(1, coinsNeededForHealthIncrease);
+        gameOverCount = Mathf.Max(0f, gameOverCount);
     }
 }

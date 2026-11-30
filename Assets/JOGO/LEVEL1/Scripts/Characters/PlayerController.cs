@@ -1,201 +1,210 @@
-using System.Collections;
-using System.Collections.Generic;
 using UnityEngine;
 
-/// <summary>
-/// Controls player movement, jumping, and climbing.
-/// </summary>
+/// <summary>Reads input per frame and applies player motion only in physics steps.</summary>
+[DisallowMultipleComponent]
+[RequireComponent(typeof(Rigidbody2D), typeof(Animator), typeof(Collider2D))]
 public class PlayerController : MonoBehaviour
 {
-    private static PlayerController instance;
-
-    [Range(0, 5)] [SerializeField] private float groundCheckRadius = 1f;
-    [SerializeField] private float speed = 10f;
+    [Header("Movement")]
+    [Min(0.01f)] [SerializeField] private float groundCheckRadius = 0.07f;
+    [Min(0f)] [SerializeField] private float speed = 3f;
     [SerializeField] private Transform groundCheck;
     [SerializeField] private LayerMask groundLayerMask;
-    [SerializeField] private float jumpForce = 50f;
+    [Min(0f)] [SerializeField] private float jumpForce = 4f;
+    [Min(0f)] [SerializeField] private float jumpTime = 0.3f;
+    [Min(0f)] [SerializeField] private float coyoteTime = 0.1f;
+    [Min(0f)] [SerializeField] private float jumpBufferTime = 0.12f;
+    [Range(0f, 1f)] [SerializeField] private float jumpReleaseMultiplier = 0.5f;
 
+    [Header("Climbing")]
     [SerializeField] private Transform ladderCheck;
     [SerializeField] private LayerMask ropeLayerMask;
-    [SerializeField] private float climbSpeed = 5f;
-    [SerializeField] private float ladderCheckDistance = 1f;
+    [Min(0f)] [SerializeField] private float climbSpeed = 1f;
+    [Min(0.01f)] [SerializeField] private float ladderCheckDistance = 1f;
 
-    private Animator anim;
-    private Rigidbody2D rb;
-    private AudioSource audioSource;
-
-    private float horizontalInput;
+    [Header("Runtime state")]
     [SerializeField] private bool isGrounded;
-    private bool isJumping;
-    private float jumpTimeCounter;
     [SerializeField] private bool isClimbing;
-    private bool isFacingRight = true;
+    public bool IsGrounded => isGrounded;
+    public bool IsClimbing => isClimbing;
+    public bool IsFacingRight => isFacingRight;
 
-    [SerializeField] private float jumpTime = 0.5f;
+    private static readonly int Walking = Animator.StringToHash("isWalking");
+    private static readonly int Grounded = Animator.StringToHash("isGrounded");
+    private static readonly int Climbing = Animator.StringToHash("isClimbing");
+    private static readonly int Jumping = Animator.StringToHash("isJumping");
+    private static readonly int WalkingJumping = Animator.StringToHash("isWalkingJumping");
+    private static readonly int Jump = Animator.StringToHash("Jump");
+    private static readonly int WalkingJump = Animator.StringToHash("WalkingJump");
+
+    private readonly Collider2D[] groundHits = new Collider2D[8];
+    private Rigidbody2D rb;
+    private Animator anim;
+    private Collider2D bodyCollider;
+    private PlayerJumpState jumpState;
+    private float horizontalInput;
+    private float verticalInput;
+    private float normalGravity;
+    private float jumpHoldRemaining;
+    private bool jumpHeld;
+    private bool jumpReleased;
+    private bool isFacingRight;
 
     private void Awake()
     {
-        if (instance == null)
-        {
-            instance = this;
-        }
-        else
-        {
-            Destroy(gameObject);
-        }
-        DontDestroyOnLoad(gameObject);
-    }
-
-    private void Start()
-    {
         rb = GetComponent<Rigidbody2D>();
         anim = GetComponent<Animator>();
-        audioSource = GetComponent<AudioSource>();
+        bodyCollider = GetComponent<Collider2D>();
+        normalGravity = rb.gravityScale;
+        isFacingRight = Mathf.Cos(transform.eulerAngles.y * Mathf.Deg2Rad) >= 0f;
+        ResetMovementState();
     }
 
     private void Update()
     {
-        if (Time.timeScale == 0f) return;
-        HandleJump();
-        HandleClimb();
-        UpdateAnimations();
+        if (Time.timeScale <= 0f) return;
+        horizontalInput = Input.GetAxis("Horizontal");
+        verticalInput = Input.GetAxisRaw("Vertical");
+        jumpHeld = Input.GetButton("Jump");
+        if (Input.GetButtonDown("Jump")) jumpState.BufferPress(Time.time, jumpBufferTime);
+        jumpReleased |= Input.GetButtonUp("Jump");
+        anim.SetBool(Walking, Mathf.Abs(horizontalInput) > 0.1f);
+        anim.SetBool(Grounded, isGrounded);
+        anim.SetBool(Climbing, isClimbing);
+        bool airborne = !isGrounded && !isClimbing;
+        anim.SetBool(Jumping, airborne);
+        anim.SetBool(WalkingJumping, airborne);
+        if (isGrounded || isClimbing)
+        {
+            anim.ResetTrigger(Jump);
+            anim.ResetTrigger(WalkingJump);
+        }
     }
 
     private void FixedUpdate()
     {
+        if (Time.timeScale <= 0f) return;
+        UpdateGrounded();
         HandleMovement();
+        HandleClimb();
+        HandleJump();
+        jumpReleased = false;
     }
 
-    /// <summary>
-    /// Handles player movement.
-    /// </summary>
+    // Kept public for existing UnityEvent/API compatibility. Input is sampled in Update.
     public void HandleMovement()
     {
-        horizontalInput = Input.GetAxis("Horizontal");
-
+        if (!isActiveAndEnabled || Time.timeScale <= 0f) return;
         rb.velocity = new Vector2(horizontalInput * speed, rb.velocity.y);
-
-        if (horizontalInput > 0 && !isFacingRight)
+        if (Mathf.Abs(horizontalInput) > 0.01f && (horizontalInput > 0f) != isFacingRight)
         {
-            Flip();
-        }
-        else if (horizontalInput < 0 && isFacingRight)
-        {
-            Flip();
+            isFacingRight = !isFacingRight;
+            transform.Rotate(0f, 180f, 0f);
         }
     }
 
-    /// <summary>
-    /// Handles player jumping.
-    /// </summary>
-    private void HandleJump()
+    private void UpdateGrounded()
     {
-        isGrounded = Physics2D.OverlapCircle(groundCheck.position, groundCheckRadius, groundLayerMask);
-
-        if (isGrounded && Input.GetButtonDown("Jump"))
-        {
-            isJumping = true;
-            jumpTimeCounter = jumpTime;
-            rb.velocity = Vector2.up * jumpForce;
-        }
-
-        if (Input.GetButtonUp("Jump"))
-        {
-            isJumping = false;
-        }
-
-        if (isJumping && Input.GetButton("Jump"))
-        {
-            if (jumpTimeCounter > 0)
+        Vector2 position = groundCheck != null ? (Vector2)groundCheck.position :
+            new Vector2(bodyCollider.bounds.center.x, bodyCollider.bounds.min.y);
+        ContactFilter2D filter = new ContactFilter2D();
+        filter.SetLayerMask(groundLayerMask);
+        filter.useTriggers = false;
+        int count = Physics2D.OverlapCircle(position, groundCheckRadius, filter, groundHits);
+        isGrounded = false;
+        for (int i = 0; i < count; i++)
+            if (groundHits[i] != null && !groundHits[i].transform.IsChildOf(transform))
             {
-                rb.velocity = Vector2.up * jumpForce;
-                jumpTimeCounter -= Time.deltaTime;
+                isGrounded = rb.velocity.y <= 0.05f;
+                break;
             }
-            else
-            {
-                isJumping = false;
-            }
-        }
+        jumpState.ObserveGround(isGrounded, Time.time);
     }
 
-    /// <summary>
-    /// Handles player climbing ladders.
-    /// </summary>
     private void HandleClimb()
     {
-        float verticalInput = Input.GetAxisRaw("Vertical");
-        RaycastHit2D hitRope = Physics2D.Raycast(ladderCheck.position, Vector2.up, ladderCheckDistance, ropeLayerMask);
-
-        if (hitRope.collider != null && verticalInput != 0)
-        {
-                isClimbing = true; 
-        }
-        else
-        {
-            isClimbing = false;
-        }
-
-       
+        Vector2 origin = ladderCheck != null ? (Vector2)ladderCheck.position : (Vector2)bodyCollider.bounds.center;
+        bool touchesLadder = Physics2D.Raycast(origin, Vector2.up, ladderCheckDistance, ropeLayerMask).collider != null;
+        // Stay attached while idle; releasing the axis should not make the player fall.
+        isClimbing = touchesLadder && (isClimbing || Mathf.Abs(verticalInput) > 0.01f);
+        rb.gravityScale = isClimbing ? 0f : normalGravity;
         if (isClimbing)
         {
-            rb.gravityScale = 0;
             rb.velocity = new Vector2(rb.velocity.x, verticalInput * climbSpeed);
-        }
-        else
-        {
-            rb.gravityScale = 3; // Set gravity scale to default value
+            jumpHoldRemaining = 0f;
+            jumpState.Reset();
         }
     }
 
-    /// <summary>
-    /// Flips the player's facing direction.
-    /// </summary>
-    private void Flip()
+    private void HandleJump()
     {
-        isFacingRight = !isFacingRight;
-        transform.Rotate(0f, 180f, 0f);
+        if (isClimbing) return;
+        if (jumpState.TryConsume(Time.time, coyoteTime))
+        {
+            isGrounded = false;
+            jumpHoldRemaining = jumpTime;
+            rb.velocity = new Vector2(rb.velocity.x, jumpForce);
+            anim.ResetTrigger(Jump);
+            anim.ResetTrigger(WalkingJump);
+            anim.SetTrigger(Mathf.Abs(horizontalInput) > 0.1f ? WalkingJump : Jump);
+        }
+        if (jumpReleased)
+        {
+            jumpHoldRemaining = 0f;
+            if (rb.velocity.y > 0f)
+                rb.velocity = new Vector2(rb.velocity.x, rb.velocity.y * jumpReleaseMultiplier);
+        }
+        if (jumpHeld && jumpHoldRemaining > 0f && rb.velocity.y > 0f)
+        {
+            rb.velocity = new Vector2(rb.velocity.x, jumpForce);
+            jumpHoldRemaining = Mathf.Max(0f, jumpHoldRemaining - Time.fixedDeltaTime);
+        }
     }
 
-    /// <summary>
-    /// Updates player animations.
-    /// </summary>
-    private void UpdateAnimations()
+    public void ResetMovementState()
     {
-        bool isWalking = Mathf.Abs(horizontalInput) > 0.1f;
-
-        anim.SetBool("isWalking", isWalking);
-        anim.SetBool("isGrounded", isGrounded);
-
-        if (isJumping)
+        horizontalInput = verticalInput = jumpHoldRemaining = 0f;
+        jumpHeld = jumpReleased = isGrounded = isClimbing = false;
+        jumpState.Reset();
+        if (rb != null) rb.gravityScale = normalGravity;
+        if (anim != null)
         {
-            if (isWalking)
-            {
-                anim.SetTrigger("WalkingJump");
-            }
-            else
-            {
-                anim.SetTrigger("Jump");
-            }
+            anim.ResetTrigger(Jump);
+            anim.ResetTrigger(WalkingJump);
+            anim.SetBool(Walking, false);
+            anim.SetBool(Grounded, false);
+            anim.SetBool(Climbing, false);
+            anim.SetBool(Jumping, false);
+            anim.SetBool(WalkingJumping, false);
         }
-        else
-        {
-            anim.ResetTrigger("Jump");
-            anim.ResetTrigger("WalkingJump");
-        }
-
-        anim.SetBool("isClimbing", isClimbing);
     }
 
-    /// <summary>
-    /// Draws debug gizmos.
-    /// </summary>
+    private void OnDisable() => ResetMovementState();
+
+    private void OnValidate()
+    {
+        groundCheckRadius = Mathf.Max(0.01f, groundCheckRadius);
+        speed = Mathf.Max(0f, speed);
+        jumpForce = Mathf.Max(0f, jumpForce);
+        jumpTime = Mathf.Max(0f, jumpTime);
+        climbSpeed = Mathf.Max(0f, climbSpeed);
+        ladderCheckDistance = Mathf.Max(0.01f, ladderCheckDistance);
+        coyoteTime = Mathf.Max(0f, coyoteTime);
+        jumpBufferTime = Mathf.Max(0f, jumpBufferTime);
+        jumpReleaseMultiplier = Mathf.Clamp01(jumpReleaseMultiplier);
+    }
+
     private void OnDrawGizmosSelected()
     {
-        Gizmos.color = Color.red;
-        Gizmos.DrawWireSphere(groundCheck.position, groundCheckRadius);
-
-        Gizmos.color = Color.yellow;
-        Gizmos.DrawRay(ladderCheck.position, Vector2.up * ladderCheckDistance);
+        if (groundCheck != null)
+        {
+            Gizmos.color = Color.red;
+            Gizmos.DrawWireSphere(groundCheck.position, groundCheckRadius);
+        }
+        if (ladderCheck != null)
+        {
+            Gizmos.color = Color.yellow;
+            Gizmos.DrawRay(ladderCheck.position, Vector2.up * ladderCheckDistance);
+        }
     }
 }
-

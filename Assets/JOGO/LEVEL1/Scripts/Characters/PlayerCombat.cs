@@ -1,279 +1,352 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
+/// <summary>Owns the persistent player's combat, health and death/respawn lifecycle.</summary>
+[DisallowMultipleComponent]
+[RequireComponent(typeof(PlayerController), typeof(Collector), typeof(SpriteRenderer))]
 public class PlayerCombat : MonoBehaviour
 {
     public static PlayerCombat instance;
-
     public static event Action OnPlayerRespawn;
+    public delegate void PlayerEvent();
+    public static event PlayerEvent OnPlayerAttack;
+    public event Action<int, int> HealthChanged;
 
-    Collector collector;
+    public enum LifeState { Alive, Dying, Respawning, GameOver }
+    public LifeState State { get; private set; }
+    public bool IsDead => State != LifeState.Alive;
+    public bool IsInvulnerable => Time.time < invulnerableUntil;
 
-    private GameController GC;
+    [Header("Health")]
+    public PlayerHealthBar pHealthBar;
+    [Min(1)] public int maxHealth = 100;
+    public int currentHealth;
+    [Min(0f)] [SerializeField] private float damageInvulnerabilityDuration = 0.35f;
+
+    [Header("Combat")]
+    [SerializeField] private Transform attackPoint;
+    [Min(0.01f)] [SerializeField] private float attackPointRadius = 1f;
+    [SerializeField] private LayerMask enemyLayerMask;
+    [Min(1)] [SerializeField] private int enemyDamageValue = 20;
+    [Min(0f)] [SerializeField] private float attackCooldown = 0.1f;
+    [Min(0f)] [SerializeField] private float attackWindup = 0.125f;
+    [Min(0.01f)] [SerializeField] private float attackDuration = 0.875f;
+    [SerializeField] private KeyCode attackKey = KeyCode.E;
+    [Tooltip("Prefer the clip event, with a fallback if an event is absent or interrupted.")]
+    [SerializeField] private bool useAnimationEvents = true;
+    [SerializeField] private AudioClip attackSound;
+
+    [Header("Respawn")]
+    [Range(0f, 1f)] [SerializeField] private float healthRestorePercentage = 0.3f;
+    [Min(0f)] [SerializeField] private float deathDelay = 2f;
+    [Min(0f)] [SerializeField] private float respawnControlDelay = 0.5f;
+    [Min(0f)] [SerializeField] private float respawnInvulnerabilityDuration = 2f;
+    [Min(0.01f)] [SerializeField] private float flashInterval = 0.1f;
+
+    private static readonly int Attacking = Animator.StringToHash("isAttacking");
+    private static readonly int Dead = Animator.StringToHash("isDead");
+    private static readonly int Hurting = Animator.StringToHash("isHurting");
+    private readonly HashSet<Component> damagedTargets = new HashSet<Component>();
+    private Collider2D[] attackHits = new Collider2D[16];
+    private Collider2D[] bodyColliders;
+    private bool[] colliderDefaults;
     private Rigidbody2D rb;
     private Animator anim;
     private AudioSource audioSource;
+    private SpriteRenderer sprite;
+    private PlayerController movement;
+    private Collector collector;
+    private PlayerAttackState attack;
+    private bool hasAttackEvent;
+    private float attackFallbackAt;
+    private Coroutine respawnRoutine;
+    private GameController checkpointController;
+    private Color normalColor;
+    private float normalGravity;
+    private float invulnerableUntil;
+    private bool wasFlashing;
+    private Vector3 fallbackSpawn;
+    private string lastLevelName;
 
-    [Header("Health System")]
-    public PlayerHealthBar pHealthBar;
-    public int maxHealth = 100;
-    public int currentHealth;
-    //private int healthBeforeDeath; // Store player's health before death
-    bool isInvulnerable = false;
-    private bool isDead;
-    private float defaultGravity;
-    private Color defaultColor;
-
-    [Header("Combat Settings")]
-    [SerializeField] private Transform attackPoint;
-    [SerializeField] private float attackPointRadius = 1f;
-    [SerializeField] private LayerMask enemyLayerMask;
-    [SerializeField] private int enemyDamageValue = 20;
-    [SerializeField] private float attackCooldown = 0.1f;
-    private bool canAttack = true;
-    [SerializeField] [Range(0f, 1f)] private float healthRestorePercentage = 0.3f; // Set this in the Inspector (default 30%)
-
-
-
-    [Header("Audio")]
-    [SerializeField] private AudioClip attackSound;
-
-    public delegate void PlayerEvent();
-    public static event PlayerEvent OnPlayerAttack;
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+    private static void ResetStatics()
+    {
+        instance = null;
+        OnPlayerRespawn = null;
+        OnPlayerAttack = null;
+    }
 
     private void Awake()
     {
-        if (instance == null)
+        if (instance != null && instance != this)
         {
-            instance = this;
-            DontDestroyOnLoad(this.gameObject);
-            SceneManager.sceneLoaded += OnSceneLoaded;
+            enabled = false;
+            Destroy(gameObject);
+            return;
         }
-        else
-        {
-            Destroy(this.gameObject);
-        }
-    }
-
-    void Start()
-    {
+        instance = this;
         rb = GetComponent<Rigidbody2D>();
         anim = GetComponent<Animator>();
+        movement = GetComponent<PlayerController>();
+        collector = GetComponent<Collector>();
+        sprite = GetComponent<SpriteRenderer>();
         audioSource = GetComponentInChildren<AudioSource>();
-        defaultGravity = rb.gravityScale;
-        defaultColor = GetComponent<SpriteRenderer>().color;
-
+        if (audioSource == null)
+        {
+            audioSource = gameObject.AddComponent<AudioSource>();
+            audioSource.playOnAwake = false;
+            audioSource.spatialBlend = 0f;
+        }
+        bodyColliders = GetComponentsInChildren<Collider2D>(true);
+        colliderDefaults = new bool[bodyColliders.Length];
+        for (int i = 0; i < bodyColliders.Length; i++) colliderDefaults[i] = bodyColliders[i].enabled;
+        if (anim.runtimeAnimatorController != null)
+            foreach (AnimationClip clip in anim.runtimeAnimatorController.animationClips)
+                foreach (AnimationEvent clipEvent in clip.events)
+                    if (clipEvent.functionName == nameof(Attack)) hasAttackEvent = true;
+        normalGravity = rb.gravityScale;
+        normalColor = sprite.color;
+        fallbackSpawn = transform.position;
+        maxHealth = Mathf.Max(1, maxHealth);
         currentHealth = maxHealth;
+        State = LifeState.Alive;
+        attack.Reset();
+        if (attackPoint == null) attackPoint = transform.Find("RightPointMeleeAttack");
+        if (attackPoint == null) Debug.LogError("Player combat requires an attack-point Transform.", this);
+        DontDestroyOnLoad(gameObject);
+        // Kept until destruction: this callback must reactivate a player hidden in the menu.
+        SceneManager.sceneLoaded += OnSceneLoaded;
+    }
+
+    private void Start()
+    {
         PersistentGameplayUI.PreserveHUD();
         BindSceneReferences();
-
-        GC = FindObjectOfType<GameController>();
-        if (GC != null) transform.position = GC.lastCheckPoint;
     }
 
-    void Update()
+    private void Update()
     {
-        if (Time.timeScale == 0f || isDead) return;
-
-        if (Input.GetKeyDown(KeyCode.E) && canAttack)
-        {
-            StartCoroutine(Attack());
-        }
-
-        if (Input.GetKeyDown(KeyCode.B))
-        {
-            SceneManager.LoadScene(SceneManager.GetActiveScene().buildIndex);
-        }
+        if (Time.timeScale <= 0f) return;
+        UpdateInvulnerabilityVisual();
+        if (State != LifeState.Alive) return;
+        if (Input.GetKeyDown(attackKey)) TryAttack();
+        // Animation events may consume the strike first; this is the timed fallback.
+        if (attack.IsHitDue(Time.time) && (!useAnimationEvents || !hasAttackEvent || Time.time >= attackFallbackAt)) Attack();
+        bool wasAttacking = attack.IsAttacking;
+        attack.Advance(Time.time);
+        if (wasAttacking && !attack.IsAttacking) anim.SetBool(Attacking, false);
     }
 
-    private IEnumerator Attack()
+    public bool TryAttack()
     {
-        canAttack = false;
-        anim.SetBool("isAttacking", true);
-
-        Collider2D[] hitEnemies = Physics2D.OverlapCircleAll(attackPoint.position, attackPointRadius, enemyLayerMask);
-        foreach (Collider2D enemy in hitEnemies)
-        {
-            enemy.GetComponent<EnemyDamage>()?.OnTakingDamage(enemyDamageValue);
-            //enemy.GetComponent<BossDamage>()?.OnTakingDamage(enemyDamageValue);
-            enemy.GetComponent<BossBehavior>()?.TakeDamage(enemyDamageValue);
-        }
-
+        if (!isActiveAndEnabled || Time.timeScale <= 0f || State != LifeState.Alive || attackPoint == null)
+            return false;
+        if (!attack.TryStart(Time.time, attackWindup, attackDuration, attackCooldown)) return false;
+        attackFallbackAt = Time.time + Mathf.Max(attackDuration, attackWindup + 0.01f);
+        anim.SetBool(Attacking, true);
+        if (attackSound != null) audioSource.PlayOneShot(attackSound);
         OnPlayerAttack?.Invoke();
-        PlaySound(attackSound);
-
-        yield return new WaitForSeconds(attackCooldown);
-
-        canAttack = true;
-        anim.SetBool("isAttacking", false);
+        return true;
     }
 
-    private void PlaySound(AudioClip clip)
+    // The existing Rogue Attack animation calls this method at its strike frame.
+    public void Attack()
     {
-        if (clip != null && audioSource != null)
+        if (!isActiveAndEnabled || Time.timeScale <= 0f || State != LifeState.Alive ||
+            attackPoint == null || !attack.TryConsumeHit(Time.time)) return;
+        ContactFilter2D filter = new ContactFilter2D();
+        filter.SetLayerMask(enemyLayerMask);
+        filter.useTriggers = true;
+        int count;
+        // Grow only when saturated, so a busy encounter never silently drops targets.
+        while (true)
         {
-            audioSource.PlayOneShot(clip);
+            count = Physics2D.OverlapCircle(attackPoint.position, attackPointRadius, filter, attackHits);
+            if (count < attackHits.Length) break;
+            Array.Resize(ref attackHits, attackHits.Length * 2);
         }
-        else
+        damagedTargets.Clear();
+        for (int i = 0; i < count; i++)
         {
-            Debug.LogError("Missing AudioClip or AudioSource!");
+            Collider2D hit = attackHits[i];
+            if (hit == null || hit.transform.IsChildOf(transform)) continue;
+            Component receiver = FindDamageReceiver(hit);
+            if (receiver == null || !damagedTargets.Add(receiver)) continue;
+            if (receiver is Behaviour behaviour && !behaviour.isActiveAndEnabled) continue;
+            if (receiver is EnhancedBossBehavior enhanced) enhanced.TakeDamage(enemyDamageValue);
+            else if (receiver is BossBehavior boss) boss.TakeDamage(enemyDamageValue);
+            else if (receiver is EnemyDamage enemy) enemy.OnTakingDamage(enemyDamageValue);
+            else if (receiver is BossDamage bossDamage) bossDamage.OnTakingDamage(enemyDamageValue);
+            else if (receiver is BossDamage1 legacyBoss) legacyBoss.OnTakingDamage(enemyDamageValue);
         }
+        Array.Clear(attackHits, 0, count);
     }
 
+    private static Component FindDamageReceiver(Collider2D hit)
+    {
+        Behaviour receiver = hit.GetComponentInParent<EnhancedBossBehavior>();
+        if (receiver != null && receiver.isActiveAndEnabled) return receiver;
+        receiver = hit.GetComponentInParent<BossBehavior>();
+        if (receiver != null && receiver.isActiveAndEnabled) return receiver;
+        receiver = hit.GetComponentInParent<EnemyDamage>();
+        if (receiver != null && receiver.isActiveAndEnabled) return receiver;
+        receiver = hit.GetComponentInParent<BossDamage>();
+        if (receiver != null && receiver.isActiveAndEnabled) return receiver;
+        receiver = hit.GetComponentInParent<BossDamage1>();
+        return receiver != null && receiver.isActiveAndEnabled ? receiver : null;
+    }
 
     public void TakingDamage(int damage)
     {
-        if (isInvulnerable || isDead)
-        {
-            return; // Don't take damage if the player is invulnerable
-        }
-
-        currentHealth = Mathf.Max(0, currentHealth - damage);
-
-        if (pHealthBar != null) pHealthBar.SetHealth(currentHealth);
-
-      
-        if (currentHealth > 0)
-        {
-            anim.SetTrigger("isHurting");
-        }
-        if (currentHealth <= 0)
-        {
-            
-            OnDeath();
-
-        }
-
-    }
-
-    private IEnumerator ResetPlayerState()
-    {
-        // Wait for 2 seconds before starting respawn
-        yield return new WaitForSeconds(2f);
-
-
-        // Reset animation and physics properties
-        anim.SetBool("isDead", false);
-        rb.gravityScale = defaultGravity;
-        GetComponent<Collider2D>().enabled = true;
-
-        OnPlayerRespawn?.Invoke(); // Notify other scripts that the player has respawned
-
-        // Restore a percentage of the player's health before death
-        int healthToRestore = Mathf.Max(1, Mathf.RoundToInt(maxHealth * healthRestorePercentage));
-        currentHealth = healthToRestore;
-
-        // Move the player to the last checkpoint position
-        if (GC != null) transform.position = GC.lastCheckPoint;
-
-        // Update the health bar without resetting currentHealth to maxHealth
-        if (pHealthBar != null) pHealthBar.SetHealth(currentHealth);
-
-        // Brief delay before re-enabling the player controls
-        yield return new WaitForSeconds(0.5f);
-
-        // Re-enable player controls and the script
-        GetComponent<PlayerController>().enabled = true;
-        this.enabled = true;
-        isDead = false;
-
-        // Optionally add an invulnerability period here to prevent instant death on respawn
-        StartCoroutine(TemporaryInvulnerability());
-    }
-
-
-
-
-    private void OnDeath()
-    {
-        if (isDead) return;
-        isDead = true;
-        StopAllCoroutines();
-        canAttack = true;
-        anim.SetBool("isAttacking", false);
-        rb.velocity = Vector2.zero; // Stop movement
-        rb.gravityScale = 0f;
-        anim.SetBool("isDead", true);
-
-        GetComponent<PlayerController>().enabled = false;
-        GetComponent<Collider2D>().enabled = false;
-        this.enabled = false;
-
-        collector.DecreaseHeartCount(); // Decrease life count
-
-        if (collector.GetHeartCount() > 0) // Check if lives remain
-        {
-            StartCoroutine(ResetPlayerState());
-        }
+        if (!isActiveAndEnabled || damage <= 0 || State != LifeState.Alive || IsInvulnerable || Time.timeScale <= 0f)
+            return;
+        CancelAttack();
+        SetHealth(Mathf.Max(0, currentHealth - damage));
+        if (currentHealth == 0) Die();
         else
         {
-            // If no lives remain, don't reset, show Game Over instead
-            Debug.Log("Out of lives. Game Over!");
+            invulnerableUntil = Time.time + damageInvulnerabilityDuration;
+            anim.SetTrigger(Hurting);
         }
-        //// Store the current health before death so it can be partially restored
-        //healthBeforeDeath = maxHealth;
-
-        //// Stop all movement by setting the velocity to zero
-        //rb.velocity = Vector3.zero;
-
-        //// Disable gravity to prevent further movement or falling
-        //rb.gravityScale = 0f;
-
-        //// Play death animation
-        //anim.SetBool("isDead", true);
-
-        //// Disable player controls and collision
-        //GetComponent<PlayerController>().enabled = false;
-        //GetComponent<Collider2D>().enabled = false;
-
-        //// Disable this script to stop further actions
-        //this.enabled = false;
-
-
-
-        //// Start coroutine to handle respawn and reset player state
-        //StartCoroutine(ResetPlayerState());
     }
 
     public void IncreaseHealth(int amount)
     {
-        currentHealth = Mathf.Min(currentHealth + amount, maxHealth);
+        if (amount <= 0 || State != LifeState.Alive) return;
+        SetHealth((int)Math.Min((long)maxHealth, (long)currentHealth + amount));
+    }
+
+    private void SetHealth(int health)
+    {
+        currentHealth = Mathf.Clamp(health, 0, maxHealth);
         if (pHealthBar != null) pHealthBar.SetHealth(currentHealth);
-        Debug.Log("Health increased by " + amount);
+        HealthChanged?.Invoke(currentHealth, maxHealth);
     }
 
-    private IEnumerator TemporaryInvulnerability()
+    private void Die()
     {
-        // Set the player to invulnerable, using a flag that prevents damage
-        isInvulnerable = true;
-
-        // Optionally, change player appearance to indicate invulnerability (like flashing effect)
-        StartCoroutine(FlashDuringInvulnerability());
-
-        yield return new WaitForSeconds(2f); // Duration of invulnerability
-
-        // Re-enable the player's vulnerability to damage
-        isInvulnerable = false;
+        State = LifeState.Dying;
+        CancelAttack();
+        invulnerableUntil = 0f;
+        sprite.color = normalColor;
+        movement.enabled = false;
+        rb.velocity = Vector2.zero;
+        rb.gravityScale = 0f;
+        for (int i = 0; i < bodyColliders.Length; i++)
+            if (bodyColliders[i] != null) bodyColliders[i].enabled = false;
+        anim.SetBool(Dead, true);
+        collector.DecreaseHeartCount();
+        if (collector.GetHeartCount() > 0) respawnRoutine = StartCoroutine(Respawn());
+        else State = LifeState.GameOver;
     }
 
-    private IEnumerator FlashDuringInvulnerability()
+    private IEnumerator Respawn()
     {
-        SpriteRenderer playerSprite = GetComponent<SpriteRenderer>();
-        Color originalColor = playerSprite.color;
+        yield return new WaitForSeconds(deathDelay);
+        State = LifeState.Respawning;
+        Vector3 position = checkpointController != null ?
+            new Vector3(checkpointController.lastCheckPoint.x, checkpointController.lastCheckPoint.y, transform.position.z) : fallbackSpawn;
+        RestoreBody(position);
+        SetHealth(Mathf.Max(1, Mathf.RoundToInt(maxHealth * healthRestorePercentage)));
+        invulnerableUntil = Time.time + respawnControlDelay + respawnInvulnerabilityDuration;
+        OnPlayerRespawn?.Invoke();
+        yield return new WaitForSeconds(respawnControlDelay);
+        State = LifeState.Alive;
+        movement.enabled = true;
+        respawnRoutine = null;
+    }
 
-        while (isInvulnerable)
+    private void UpdateInvulnerabilityVisual()
+    {
+        if (!IsInvulnerable)
         {
-            // Flash effect: alternate between visible and invisible
-            playerSprite.color = new Color(originalColor.r, originalColor.g, originalColor.b, 0.5f); // half transparency
-            yield return new WaitForSeconds(0.1f);
-            playerSprite.color = originalColor;
-            yield return new WaitForSeconds(0.1f);
+            if (wasFlashing) sprite.color = normalColor;
+            wasFlashing = false;
+            return;
         }
+        wasFlashing = true;
+        Color color = normalColor;
+        if (Mathf.FloorToInt(Time.time / Mathf.Max(0.01f, flashInterval)) % 2 == 0) color.a *= 0.5f;
+        sprite.color = color;
+        if (Time.time + Time.deltaTime >= invulnerableUntil) sprite.color = normalColor;
+    }
 
-        // Ensure player returns to original color after invulnerability
-        playerSprite.color = originalColor;
+    private void CancelAttack()
+    {
+        attack.Reset();
+        damagedTargets.Clear();
+        if (anim != null) anim.SetBool(Attacking, false);
+    }
+
+    private void RestoreBody(Vector3 position)
+    {
+        movement.ResetMovementState();
+        transform.position = position;
+        rb.position = position;
+        rb.velocity = Vector2.zero;
+        rb.angularVelocity = 0f;
+        rb.gravityScale = normalGravity;
+        sprite.color = normalColor;
+        for (int i = 0; i < bodyColliders.Length; i++)
+            if (bodyColliders[i] != null) bodyColliders[i].enabled = colliderDefaults[i];
+        anim.SetBool(Dead, false);
+        anim.ResetTrigger(Hurting);
+    }
+
+    public void RestoreState(Vector3 position, int health)
+    {
+        if (respawnRoutine != null) StopCoroutine(respawnRoutine);
+        respawnRoutine = null;
+        CancelAttack();
+        invulnerableUntil = 0f;
+        State = LifeState.Alive;
+        RestoreBody(position);
+        movement.enabled = true;
+        enabled = true;
+        BindSceneReferences();
+        SetHealth(Mathf.Clamp(health, 1, maxHealth));
+        fallbackSpawn = position;
+        if (checkpointController != null) checkpointController.lastCheckPoint = position;
+    }
+
+    private void BindSceneReferences()
+    {
+        checkpointController = GameController.instance;
+        PlayerHealthBar sceneBar = PersistentGameplayUI.FindHUD<PlayerHealthBar>();
+        if (sceneBar != null) pHealthBar = sceneBar;
+        if (pHealthBar != null)
+        {
+            pHealthBar.SetMaxValue(maxHealth);
+            pHealthBar.SetHealth(currentHealth);
+        }
+    }
+
+    private void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene, LoadSceneMode mode)
+    {
+        if (instance != this || mode != LoadSceneMode.Single) return;
+        bool gameplay = scene.name.StartsWith("Level", StringComparison.Ordinal);
+        gameObject.SetActive(gameplay);
+        if (!gameplay)
+        {
+            lastLevelName = null;
+            return;
+        }
+        bool freshLife = lastLevelName == null || lastLevelName == scene.name;
+        RestoreState(transform.position, freshLife ? maxHealth : currentHealth);
+        if (freshLife) collector.ResetLives();
+        lastLevelName = scene.name;
+    }
+
+    private void OnDisable()
+    {
+        if (instance != this) return;
+        if (respawnRoutine != null) StopCoroutine(respawnRoutine);
+        respawnRoutine = null;
+        CancelAttack();
+        if (sprite != null) sprite.color = normalColor;
     }
 
     private void OnDestroy()
@@ -282,69 +355,27 @@ public class PlayerCombat : MonoBehaviour
         if (instance == this) instance = null;
     }
 
-    private void BindSceneReferences()
+    private void OnValidate()
     {
-        GC = GameController.instance;
-        collector = GetComponent<Collector>();
-        pHealthBar = PersistentGameplayUI.FindHUD<PlayerHealthBar>();
-        if (pHealthBar != null)
-        {
-            pHealthBar.SetMaxValue(maxHealth);
-            pHealthBar.SetHealth(currentHealth);
-        }
-    }
-
-    private string lastLevelName;
-
-    private void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene, LoadSceneMode mode)
-    {
-        if (instance != this) return;
-        bool reloadingLevel = lastLevelName == scene.name;
-        bool gameplay = scene.name.StartsWith("Level");
-        gameObject.SetActive(gameplay);
-        if (!gameplay)
-        {
-            lastLevelName = null;
-            return;
-        }
-        BindSceneReferences();
-        if (rb != null)
-        {
-            int health = reloadingLevel || lastLevelName == null ? maxHealth : currentHealth;
-            RestoreState(transform.position, health);
-            if ((reloadingLevel || lastLevelName == null) && collector != null) collector.ResetLives();
-        }
-        lastLevelName = scene.name;
-    }
-
-    public void RestoreState(Vector3 position, int health)
-    {
-        StopAllCoroutines();
-        isDead = false;
-        isInvulnerable = false;
-        canAttack = true;
-        currentHealth = Mathf.Clamp(health, 1, maxHealth);
-        transform.position = position;
-        rb.velocity = Vector2.zero;
-        rb.gravityScale = defaultGravity;
-        anim.SetBool("isDead", false);
-        anim.SetBool("isAttacking", false);
-        GetComponent<Collider2D>().enabled = true;
-        GetComponent<SpriteRenderer>().color = defaultColor;
-        GetComponent<PlayerController>().enabled = true;
-        enabled = true;
-        BindSceneReferences();
-        if (GC != null) GC.lastCheckPoint = position;
+        maxHealth = Mathf.Max(1, maxHealth);
+        currentHealth = Mathf.Clamp(currentHealth, 0, maxHealth);
+        enemyDamageValue = Mathf.Max(1, enemyDamageValue);
+        attackPointRadius = Mathf.Max(0.01f, attackPointRadius);
+        attackCooldown = Mathf.Max(0f, attackCooldown);
+        attackWindup = Mathf.Max(0f, attackWindup);
+        attackDuration = Mathf.Max(attackWindup + 0.01f, attackDuration);
+        healthRestorePercentage = Mathf.Clamp01(healthRestorePercentage);
+        deathDelay = Mathf.Max(0f, deathDelay);
+        respawnControlDelay = Mathf.Max(0f, respawnControlDelay);
+        respawnInvulnerabilityDuration = Mathf.Max(0f, respawnInvulnerabilityDuration);
+        damageInvulnerabilityDuration = Mathf.Max(0f, damageInvulnerabilityDuration);
+        flashInterval = Mathf.Max(0.01f, flashInterval);
     }
 
     private void OnDrawGizmosSelected()
     {
-        if (attackPoint != null)
-        {
-            Gizmos.color = Color.red;
-            Gizmos.DrawWireSphere(attackPoint.position, attackPointRadius);
-        }
+        if (attackPoint == null) return;
+        Gizmos.color = Color.red;
+        Gizmos.DrawWireSphere(attackPoint.position, attackPointRadius);
     }
 }
-
-

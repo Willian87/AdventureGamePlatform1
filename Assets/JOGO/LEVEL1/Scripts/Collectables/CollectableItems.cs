@@ -1,8 +1,6 @@
-using System.Collections;
-using System.Collections.Generic;
-using UnityEngine;
-
-public interface CollectableItems 
+/// <summary>A pickup accepts collection once; the legacy callback remains available.</summary>
+public interface CollectableItems
 {
-    public void Collector();
+    bool TryCollect();
+    void Collector();
 }
